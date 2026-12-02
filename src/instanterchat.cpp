@@ -34,20 +34,21 @@
 
 #define CHAT_HEADER "\x1e\x51[\x1e\x06instanterchat\x1e\x51]\x1e\x01 "
 
-#define RVA_ATTACH_SITE   0x057400 // call 057CC0, scheduler::AttachHolder(holder), in scheduler start
-#define RVA_ATTACH        0x057CC0
-#define RVA_FORMAT_SITE1  0x18C84C // call 09E090 in 18C810: opcode 0x2B, and the last release
-#define RVA_FORMAT_SITE2  0x18C87D // call 09E090 in 18C870: opcode 0x71
-#define RVA_FORMAT        0x09E090 // cdecl (holder, result, part)
-#define RVA_RELEASE_SITE1 0x057537 // call 18CEA0, holder::Release(), as a scheduler is torn down
-#define RVA_RELEASE_SITE2 0x0A9684
-#define RVA_RELEASE       0x18CEA0
-#define RVA_CLONE_SITE    0x05BAD3 // call 18CEF0, holder::Clone(), scheduler opcode 0x80
-#define RVA_CLONE         0x18CEF0
-#define RVA_CHAT_SITE     0x09E35D // call AD660 in 09E090: the chat line
-#define RVA_CHAT          0x0AD660
-#define RVA_FLOAT_BRANCH  0x09E229 // jne 9E328 (0F 85 rel32): skips the floating number when taken
-#define RVA_GAME_STATE    0x456A28 // pointer to a state whose first dword is 0x60 in game
+// Everything is found by signature in FFXiMain's .text, each having to match exactly once ('|'
+// marks the address wanted when the signature starts before it). RVAs are of the 2026-10-24 and
+// 2026-12-01 builds (where they differ); signatures were made by tools/sigtool.py. The functions are
+// the targets of the calls found, and have to agree: both prints call one format, both releases
+// one release, and the chat call and floating branch lie inside that format.
+#define SIG_ATTACH_SITE   "E8 ?? ?? ?? ?? 8B 54 24 14 8B 4C 24 18 3B CB"           // 057400: call 057CC0, scheduler::AttachHolder(holder), in scheduler start
+#define SIG_FORMAT_SITE1  "E8 ?? ?? ?? ?? 66 8B 47 08 8B 4F 0C"                    // 18C84C/18DE1C: call 09E090 (cdecl (holder, result, part)) in opcode 0x2B's print, and the last release's
+#define SIG_FORMAT_SITE2  "52 51 | E8 ?? ?? ?? ?? 83 C4 0C C2 04 00"               // 18C87D/18DE4D: call 09E090 in opcode 0x71's print
+#define SIG_RELEASE_SITE1 "E8 ?? ?? ?? ?? 8B 8E 80 00 00 00 8B 09"                 // 057537: call 18CEA0/18E470, holder::Release(), as a scheduler is torn down
+#define SIG_RELEASE_SITE2 "E8 ?? ?? ?? ?? 8B CB E8 ?? ?? ?? ?? F6 44 24 0C 01"     // 0A9684
+#define SIG_CLONE_SITE    "E8 ?? ?? ?? ?? 8B F8 8B CF E8 ?? ?? ?? ?? 57"           // 05BAD3: call 18CEF0/18E4C0, holder::Clone(), scheduler opcode 0x80
+#define SIG_CHAT_SITE     "E8 ?? ?? ?? ?? 83 C4 1C 5F 5E 5D 5B 83 C4 20"           // 09E35D: call AD660 in 09E090: the chat line
+#define SIG_FLOAT_BRANCH  "0F 85 ?? ?? ?? ?? 8B CE E8 ?? ?? ?? ?? 85 C0 0F 84 ?? ?? ?? ?? 57" // 09E229: jne 9E328, skips the floating number when taken
+#define SIG_GAME_STATE    "A1 ?? ?? ?? ?? 83 38 60" // mov eax, [state]; cmp [eax], 0x60: many, all naming 456A28/457BD8
+#define FORMAT_SIZE 0x2E0 // 09E090 runs to 09E36C
 #define HOLDERS_MAX 256
 #define RESULTS_MAX 64
 
@@ -91,10 +92,49 @@ static bool PatchCall(uintptr_t site, uintptr_t expect, uintptr_t to)
     return true;
 }
 
-// Makes the jne that skips the floating number a jmp (nop; jmp rel32, same target), or puts it back
-static void SkipFloating(uintptr_t base, bool skip)
+// Each match of a signature ("8B ?? | E8", see above) in [start, end), up to max, as the address at
+// its '|'; returns how many there were, counting past max
+static uint32_t Scan(uintptr_t start, uintptr_t end, const char* sig, uintptr_t* found, uint32_t max)
 {
-    uint8_t* branch = (uint8_t*)(base + RVA_FLOAT_BRANCH);
+    int16_t bytes[64]; // -1 wild
+    uint32_t len = 0, lead = 0;
+    for (const char* s = sig; *s && len < 64;) {
+        if (*s == ' ') {
+            ++s;
+        } else if (*s == '|') {
+            lead = len;
+            ++s;
+        } else if (*s == '?') {
+            bytes[len++] = -1;
+            s += 2;
+        } else {
+            const char hex[3] = { s[0], s[1], 0 };
+            bytes[len++] = (int16_t)strtoul(hex, nullptr, 16);
+            s += 2;
+        }
+    }
+    uint32_t count = 0;
+    for (uintptr_t a = start; a + len <= end; ++a) {
+        const uint8_t* p = (const uint8_t*)a;
+        uint32_t i = 0;
+        while (i < len && (bytes[i] < 0 || p[i] == bytes[i]))
+            ++i;
+        if (i == len) {
+            if (count < max)
+                found[count] = a + lead;
+            ++count;
+        }
+    }
+    return count;
+}
+
+static uintptr_t CallTarget(uintptr_t site) { return site + 5 + *(const int32_t*)(site + 1); }
+
+// Makes the jne that skips the floating number a jmp (nop; jmp rel32, same target), or puts it back
+static uintptr_t FloatBranch;
+static void SkipFloating(bool skip)
+{
+    uint8_t* branch = (uint8_t*)FloatBranch;
     DWORD old;
     VirtualProtect(branch, 2, PAGE_EXECUTE_READWRITE, &old);
     branch[0] = skip ? 0x90 : 0x0F;
@@ -103,26 +143,31 @@ static void SkipFloating(uintptr_t base, bool skip)
     FlushInstructionCache(GetCurrentProcess(), branch, 2);
 }
 
+// The calls made ours: site and game are filled in by Find
 struct Site {
-    uint32_t site, game;
+    const char* name;
+    const char* sig;
     uintptr_t hook;
+    uintptr_t site, game;
 };
-static const Site Sites[] = {
-    { RVA_ATTACH_SITE, RVA_ATTACH, (uintptr_t)AttachHook },
-    { RVA_FORMAT_SITE1, RVA_FORMAT, (uintptr_t)FormatHook },
-    { RVA_FORMAT_SITE2, RVA_FORMAT, (uintptr_t)FormatHook },
-    { RVA_RELEASE_SITE1, RVA_RELEASE, (uintptr_t)ReleaseHook },
-    { RVA_RELEASE_SITE2, RVA_RELEASE, (uintptr_t)ReleaseHook },
-    { RVA_CLONE_SITE, RVA_CLONE, (uintptr_t)CloneHook },
-    { RVA_CHAT_SITE, RVA_CHAT, (uintptr_t)ChatHook },
+static Site Sites[] = {
+    { "attach", SIG_ATTACH_SITE, (uintptr_t)AttachHook, 0, 0 },
+    { "format 0x2B", SIG_FORMAT_SITE1, (uintptr_t)FormatHook, 0, 0 },
+    { "format 0x71", SIG_FORMAT_SITE2, (uintptr_t)FormatHook, 0, 0 },
+    { "release teardown", SIG_RELEASE_SITE1, (uintptr_t)ReleaseHook, 0, 0 },
+    { "release A9684", SIG_RELEASE_SITE2, (uintptr_t)ReleaseHook, 0, 0 },
+    { "clone", SIG_CLONE_SITE, (uintptr_t)CloneHook, 0, 0 },
+    { "chat", SIG_CHAT_SITE, (uintptr_t)ChatHook, 0, 0 },
 };
 #define SITES (int)(sizeof(Sites) / sizeof(Sites[0]))
+enum { S_ATTACH, S_FORMAT1, S_FORMAT2, S_RELEASE1, S_RELEASE2, S_CLONE, S_CHAT };
 
 class InstanterChat : public IPlugin {
     IAshitaCore* m_Core = nullptr;
     uintptr_t m_Base = 0;
     bool m_Hooked = false;  // the calls are ours, from load to unload
     bool m_Enabled = true;  // new actions are let out early; off leaves them to the scheduler
+    char m_Problem[160] = "";  // why not hooked
 
     // Holders waiting for the end of the frame, each with a reference of ours, and the results of
     // each holder already let out, whose chat lines the scheduler's prints are to drop
@@ -204,7 +249,7 @@ class InstanterChat : public IPlugin {
                 if (count > RESULTS_MAX)
                     count = RESULTS_MAX;
                 const uint8_t* entries = *(uint8_t**)(list + 0x20);
-                SkipFloating(m_Base, true);
+                SkipFloating(true);
                 for (int i = 0; i < count && entries; ++i) {
                     if (list[0x24 + i] || ((before >> i) & 1) || !*(const uint32_t*)(entries + i * 0x34 + 0x18))
                         continue; // printed already, let out already, or not filled in
@@ -213,7 +258,7 @@ class InstanterChat : public IPlugin {
                     results |= 1ull << i;
                     ++m_LetOut;
                 }
-                SkipFloating(m_Base, false);
+                SkipFloating(false);
             }
             if (results && known)
                 known->results |= results;
@@ -226,29 +271,97 @@ class InstanterChat : public IPlugin {
         m_PendingCount = 0;
     }
 
+    // Finds every call, branch and pointer by signature (see the top), or says what was not found
+    bool Find()
+    {
+        auto nt = (const IMAGE_NT_HEADERS*)(m_Base + ((const IMAGE_DOS_HEADER*)m_Base)->e_lfanew);
+        const IMAGE_SECTION_HEADER* section = IMAGE_FIRST_SECTION(nt);
+        uintptr_t start = 0, end = 0;
+        for (int i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++section)
+            if (!memcmp(section->Name, ".text", 6)) {
+                start = m_Base + section->VirtualAddress;
+                end = start + section->Misc.VirtualSize;
+            }
+        if (!start) {
+            snprintf(m_Problem, sizeof(m_Problem), "no .text in FFXiMain.dll");
+            return false;
+        }
+        for (int i = 0; i < SITES; ++i) {
+            uintptr_t found = 0;
+            const uint32_t count = Scan(start, end, Sites[i].sig, &found, 1);
+            if (count != 1) {
+                snprintf(m_Problem, sizeof(m_Problem), "the %s call matched %u times, not once", Sites[i].name, count);
+                return false;
+            }
+            Sites[i].site = found;
+            Sites[i].game = CallTarget(found);
+        }
+        uintptr_t branch = 0;
+        uint32_t count = Scan(start, end, SIG_FLOAT_BRANCH, &branch, 1);
+        if (count != 1) {
+            snprintf(m_Problem, sizeof(m_Problem), "the floating number branch matched %u times, not once", count);
+            return false;
+        }
+        const uintptr_t format = Sites[S_FORMAT1].game;
+        if (Sites[S_FORMAT2].game != format || Sites[S_RELEASE2].game != Sites[S_RELEASE1].game ||
+            Sites[S_CHAT].site <= format || Sites[S_CHAT].site >= format + FORMAT_SIZE ||
+            branch <= format || branch >= Sites[S_CHAT].site) {
+            snprintf(m_Problem, sizeof(m_Problem), "the calls found do not agree on format and release");
+            return false;
+        }
+        // the state pointer: every read of it in .text that names a pointer in this module, all one
+        uintptr_t reads[64];
+        count = Scan(start, end, SIG_GAME_STATE, reads, 64);
+        uintptr_t state = 0;
+        uint32_t agree = 0;
+        for (uint32_t i = 0; i < count && i < 64; ++i) {
+            const uintptr_t p = *(const uint32_t*)(reads[i] + 1);
+            if (p < m_Base || p >= m_Base + nt->OptionalHeader.SizeOfImage)
+                continue;
+            if (state && p != state) {
+                snprintf(m_Problem, sizeof(m_Problem), "the game state reads name %08X and %08X", (uint32_t)state, (uint32_t)p);
+                return false;
+            }
+            state = p;
+            ++agree;
+        }
+        if (agree < 2) {
+            snprintf(m_Problem, sizeof(m_Problem), "the game state pointer was read %u times, not 2 or more", agree);
+            return false;
+        }
+        FloatBranch = branch;
+        GameState = (void**)state;
+        GameAttach = (AttachFn)Sites[S_ATTACH].game;
+        GameFormat = (FormatFn)format;
+        GameRelease = (ReleaseFn)Sites[S_RELEASE1].game;
+        GameClone = (CloneFn)Sites[S_CLONE].game;
+        GameChat = (ChatFn)Sites[S_CHAT].game;
+        return true;
+    }
+
     // Points every call at our hooks, or back at the client, putting back what was done if one of
-    // them is not the call it should be (another build of the client)
+    // them is not the call it should be
     bool Hook(bool on)
     {
         if (on == m_Hooked)
             return true;
-        const uintptr_t base = m_Base;
-        const uint8_t* branch = (const uint8_t*)(base + RVA_FLOAT_BRANCH);
-        if (on && (branch[0] != 0x0F || branch[1] != 0x85))
+        const uint8_t* branch = (const uint8_t*)FloatBranch;
+        if (on && (branch[0] != 0x0F || branch[1] != 0x85)) {
+            snprintf(m_Problem, sizeof(m_Problem), "the floating number branch is not a jne (patched by something else?)");
             return false;
+        }
         if (!on) {
             for (uint32_t h = 0; h < m_PendingCount; ++h)
                 OnRelease(m_Pending[h]);
             m_PendingCount = 0;
         }
         for (int i = 0; i < SITES; ++i) {
-            const uintptr_t game = base + Sites[i].game;
-            const bool done = on ? PatchCall(base + Sites[i].site, game, Sites[i].hook)
-                                 : PatchCall(base + Sites[i].site, Sites[i].hook, game);
+            const bool done = on ? PatchCall(Sites[i].site, Sites[i].game, Sites[i].hook)
+                                 : PatchCall(Sites[i].site, Sites[i].hook, Sites[i].game);
             if (!done) {
                 for (int j = 0; j < i; ++j)
-                    PatchCall(base + Sites[j].site, on ? Sites[j].hook : base + Sites[j].game,
-                              on ? base + Sites[j].game : Sites[j].hook);
+                    PatchCall(Sites[j].site, on ? Sites[j].hook : Sites[j].game, on ? Sites[j].game : Sites[j].hook);
+                snprintf(m_Problem, sizeof(m_Problem), "the %s call is not the call it was (patched by something else?)", Sites[i].name);
                 return false;
             }
         }
@@ -261,7 +374,7 @@ public:
     const char* GetAuthor() const override { return "lin"; }
     const char* GetDescription() const override { return "Battle messages in the chat log when their packet arrives, not at the animation's hit."; }
     const char* GetLink() const override { return ""; }
-    double GetVersion() const override { return 1.1; }
+    double GetVersion() const override { return 1.2; }
     uint32_t GetFlags() const override
     {
         return (uint32_t)(Ashita::PluginFlags::UseCommands | Ashita::PluginFlags::UseDirect3D);
@@ -274,14 +387,8 @@ public:
         m_Base = (uintptr_t)GetModuleHandleA("FFXiMain.dll");
         if (!m_Base)
             return false;
-        GameAttach = (AttachFn)(m_Base + RVA_ATTACH);
-        GameRelease = (ReleaseFn)(m_Base + RVA_RELEASE);
-        GameClone = (CloneFn)(m_Base + RVA_CLONE);
-        GameFormat = (FormatFn)(m_Base + RVA_FORMAT);
-        GameChat = (ChatFn)(m_Base + RVA_CHAT);
-        GameState = (void**)(m_Base + RVA_GAME_STATE);
-        if (!Hook(true))
-            Print("this FFXiMain.dll is not the build instanterchat knows; nothing changed");
+        if (!Find() || !Hook(true))
+            Print("not active, nothing changed: %s", m_Problem);
         return true;
     }
 
@@ -310,7 +417,7 @@ public:
         if (!_stricmp(args, "on") || !_stricmp(args, "off"))
             m_Enabled = !_stricmp(args, "on");
         if (!m_Hooked)
-            Print("not active: this FFXiMain.dll is not the build instanterchat knows");
+            Print("not active: %s", m_Problem);
         else
             Print("%s; %u results let out early, %u later chat lines dropped. /instanterchat on | off",
                   m_Enabled ? "on" : "off", m_LetOut, m_Dropped);
